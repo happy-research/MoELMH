@@ -14,10 +14,8 @@ from openprompt import PromptDataLoader
 from transformers.tokenization_utils import PreTrainedTokenizer
 import torch.nn as nn
 from transformers import AdamW
-from torch.utils.data import random_split
 from torch import Tensor
 from openprompt.prompts import ManualTemplate
-from clone import clone_module
 import gc
 from transformers import BertConfig
 import copy
@@ -112,33 +110,15 @@ def copy_batch(batch,device):
     return n_batch
         
 
-def read_data_csv(file,ratio):
-    record=[]
-    with open(file,newline='') as csvfile:
-        read=csv.reader(csvfile)
-        for item in read:
-            record.append(item[1:])
-    record=record[1:]
-    for ind,sample in enumerate(record):
-        sample.insert(0,ind)
-        sample[2]=int(sample[2])#cpu
-        sample[3]=int(sample[3])#graphic
-        sample[4]=int(sample[4])#hardisk
-        sample[5]=int(sample[5])#ram
-        sample[6]=int(sample[6])#screen
-    train_set, valid_set=random_split(record,
-                 #[0.7,0.3],
-                 ratio,
-                 generator=torch.Generator().manual_seed(42))
-    dataset={}
-    train_dataset=[]
-    valid_dataset=[]
-    for item in train_set:
-        train_dataset.append(InputExample(guid=item[0],text_a=item[1],label=item[2:]))
-    for item in valid_set:
-        valid_dataset.append(InputExample(guid=item[0],text_a=item[1],label=item[2:]))
-    dataset['train']=train_dataset
-    dataset['valid']=valid_dataset
+def read_data_csv(file):
+    dataset = []
+    with open(file, newline='') as csvfile:
+        reader = csv.reader(csvfile)
+        next(reader)  # Skip header
+        for idx, row in enumerate(reader):
+            # Same CSV layout as the original: index, text, five labels.
+            dataset.append(InputExample(guid=idx, text_a=row[1],
+                                        label=[int(v) for v in row[2:7]]))
     return dataset
 
 
@@ -148,7 +128,6 @@ class multiMask_MixTemplateModel(nn.Module):
                 tokenizer: PreTrainedTokenizer,
                 WrapperClass,
                 dataset,
-                needdata,
                 num_expert,
                 #classes,
                 epoch,
@@ -224,14 +203,9 @@ class multiMask_MixTemplateModel(nn.Module):
         )
         self.promptModel.to(device)
 
-        #train_set, valid_set=random_split(dataset,
-        #                                  [0.7,0.3],
-        #                                  generator=torch.Generator().manual_seed(42))
-        train_set=dataset['train']
-        valid_set=dataset['valid']
-        
-        finetune_set=needdata['train']
-        test_set=needdata['valid']
+        train_set = dataset['train']
+        valid_set = dataset['valid']
+        test_set = dataset['test']
 
         self.train_data_loader = PromptDataLoader(
             dataset = train_set,
@@ -251,15 +225,6 @@ class multiMask_MixTemplateModel(nn.Module):
             #max_seq_length=800,
         )
         
-        self.finetune_data_loader = PromptDataLoader(
-            dataset = finetune_set,
-            tokenizer = tokenizer,
-            template = self.promptTemplate,
-            tokenizer_wrapper_class=WrapperClass,
-            batch_size=16,
-            shuffle=True,
-            #max_seq_length=800,
-        )
         self.test_data_loader = PromptDataLoader(
             dataset = test_set,
             tokenizer = tokenizer,
@@ -271,7 +236,7 @@ class multiMask_MixTemplateModel(nn.Module):
         
         self.k = 3
         self.num_expert = num_expert
-        self.MoELMH = []#The list containing all expert language modeling heads
+        self.MoELMH = nn.ModuleList()#The list containing all expert language modeling heads
         for i in range(num_expert):
             #clone_LMH = type(plm.cls)(BertConfig)
             #clone_LMH = nn.Sequential(
@@ -471,14 +436,6 @@ class multiMask_MixTemplateModel(nn.Module):
         output = torch.cat(output_buf_list)
         return output
     
-    def train(self):
-        self.promptModel.train()
-        self.w_gate.train()
-
-    def eval(self):
-        self.promptModel.eval()
-        self.w_gate.eval()
-    
     def set_epoch(self,epoch):
         self.epoch=epoch
 
@@ -487,386 +444,124 @@ class multiMask_MixTemplateModel(nn.Module):
 
 
 
+TASKS = ['cpu', 'graphic', 'hard', 'ram', 'screen']
+
+
+@torch.no_grad()
+def evaluate(model, data_loader, device, collect_predictions=False):
+    model.eval()
+    correct = [0] * len(TASKS)
+    total = 0
+    records = []
+    for batch in data_loader:
+        batch.to(device)
+        outputs = model(batch)[:5]
+        labels = batch['label']
+        predictions = [logits.argmax(dim=-1) for logits in outputs]
+        for j, pred in enumerate(predictions):
+            correct[j] += (pred == labels[:, j]).sum().item()
+        if collect_predictions:
+            for i in range(labels.size(0)):
+                record = {'index': total + i}
+                for j, task in enumerate(TASKS):
+                    record[f'{task}_label'] = labels[i, j].item()
+                    record[f'{task}_prediction'] = predictions[j][i].item()
+                    record[f'{task}_all_pred'] = outputs[j][i].cpu().tolist()
+                records.append(record)
+        total += labels.size(0)
+    if total == 0:
+        raise ValueError('Evaluation dataset is empty.')
+    accuracies = {task: correct[j] / total for j, task in enumerate(TASKS)}
+    mean_acc = sum(accuracies.values()) / len(TASKS)
+    return accuracies, mean_acc, records
+
+
 if __name__ == '__main__':
     device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
     print(device)
-
     plm, tokenizer, model_config, WrapperClass = load_plm("bert", "bert-base-cased")
-    
     num_expert = 5
-    
-    #assert(1==2)
-    
-    #dataset=read_data_csv("newdata/clean_new_processed_review_all_map.csv",[16274,6975])
-    #dataset=read_data_csv("newdata/new_need_all_map.csv",[1149,1148])
-    dataset=read_data_csv("newdata/new_review_all_map.csv",[17018,7293])
-    need_dataset=read_data_csv("newdata/new_need_all_map.csv",[1149,1148])
-    
-    log_file_name='./result/MoELMH_exp5_k3_reviseMIL_SimLab/run2/log_run2.txt'
-    
-    epoch=20
-    template='{"soft": "unused unused unused unused"} {"mask"} {"mask"} {"mask"} {"mask"} {"mask"} {"placeholder":"text_a"} {"soft": "unused unused"}'
-    
-    
-    model=multiMask_MixTemplateModel(plm,
-                                   tokenizer,
-                                   WrapperClass,
-                                   dataset,
-                                   need_dataset,
-                                   num_expert,
-                                   epoch,
-                                   template,
-                                   device,
-                                   cpu_classes,
-                                    cpu_label_words,
-                                    graphic_classes,
-                                    graphic_label_words,
-                                    hard_classes,
-                                    hard_label_words,
-                                    ram_classes,
-                                    ram_label_words,
-                                    scre_classes,
-                                    scre_label_words)
-    
+    epoch = 20
+    template = '{"soft": "unused unused unused unused"} {"mask"} {"mask"} {"mask"} {"mask"} {"mask"} {"placeholder":"text_a"} {"soft": "unused unused"}'
 
-    
-    #-----------------------Train-------------------------
-    #model.train()
+    dataset = {
+        'train': read_data_csv('newdata/train.csv'),
+        'valid': read_data_csv('newdata/valid.csv'),
+        'test': read_data_csv('newdata/test.csv'),
+    }
+    result_dir = './result/MoELMH/run2'
+    os.makedirs(result_dir, exist_ok=True)
+    log_file_name = os.path.join(result_dir, 'log_run2.txt')
+    checkpoint_path = os.path.join(result_dir, 'best_model.pt')
+
+    model = multiMask_MixTemplateModel(
+        plm, tokenizer, WrapperClass, dataset, num_expert, epoch,
+        template, device, cpu_classes, cpu_label_words,
+        graphic_classes, graphic_label_words, hard_classes, hard_label_words,
+        ram_classes, ram_label_words, scre_classes, scre_label_words
+    )
+
+    def log(message):
+        print(message)
+        with open(log_file_name, 'a') as f:
+            f.write(message + '\n')
+
+    best_valid_acc = float('-inf')
+    best_epoch = None
+
+    # ----------------------- Train and model selection -----------------------
     for i in range(model.epoch):
-        count=0
-        loss_rec=0
         model.train()
+        loss_rec = 0.0
+        count = 0
         for batch in model.train_data_loader:
             batch.to(device)
-            
-            labels=batch['label']
-            label_trans=torch.transpose(batch['label'],0,1)
-            cpu_labels=label_trans[0]
-            graphic_labels=label_trans[1]
-            hard_labels=label_trans[2]
-            ram_labels=label_trans[3]
-            scre_labels=label_trans[4]
-            
-            #share model
+            labels = batch['label']
             cpu_logits, graphic_logits, hard_logits, ram_logits, scre_logits, miloss = model(batch)
-            
-            cpu_loss=model.cross_entropy(cpu_logits,cpu_labels)
-            graphic_loss=model.cross_entropy(graphic_logits,graphic_labels)
-            hard_loss=model.cross_entropy(hard_logits,hard_labels)
-            ram_loss=model.cross_entropy(ram_logits,ram_labels)
-            scre_loss=model.cross_entropy(scre_logits,scre_labels)
-            
-            shared_loss=cpu_loss+graphic_loss+hard_loss+ram_loss+scre_loss+miloss
-            
+            cpu_loss = model.cross_entropy(cpu_logits, labels[:, 0])
+            graphic_loss = model.cross_entropy(graphic_logits, labels[:, 1])
+            hard_loss = model.cross_entropy(hard_logits, labels[:, 2])
+            ram_loss = model.cross_entropy(ram_logits, labels[:, 3])
+            scre_loss = model.cross_entropy(scre_logits, labels[:, 4])
+            shared_loss = cpu_loss + graphic_loss + hard_loss + ram_loss + scre_loss + miloss
             shared_loss.backward()
-            
-            model.optimizer1.step()
-            model.optimizer1.zero_grad()
-            
-            model.optimizer2.step()
-            model.optimizer2.zero_grad()
-            
-            model.optimizer3.step()
-            model.optimizer3.zero_grad()
-            
-            count+=1
-            loss_rec+=shared_loss
-            #break
-            
-            
+            for optimizer in (model.optimizer1, model.optimizer2, model.optimizer3):
+                optimizer.step()
+                optimizer.zero_grad()
+            count += 1
+            loss_rec += shared_loss.item()
+        if count == 0:
+            raise ValueError('Training dataset is empty.')
         gc.collect()
         torch.cuda.empty_cache()
-        print('NO.',i,' epoch avg loss: ',loss_rec/count)
-        
-        f = open(log_file_name, "a")
-        f.write('NO.'+str(i)+' epoch avg loss: '+str(loss_rec/count)+'\n')
-        f.close()
-    
-        #save checkpoint
-        if(i==4 or i==9 or i==14 or i==19 or i==24 or i==29):
-            with torch.no_grad():
-                model.eval()
-                cpu_preds=[]
-                cpu_labels=[]
-                cpu_all_pred=[]
-                graphic_preds=[]
-                graphic_labels=[]
-                graphic_all_pred=[]
-                hard_preds=[]
-                hard_labels=[]
-                hard_all_pred=[]
-                ram_preds=[]
-                ram_labels=[]
-                ram_all_pred=[]
-                scre_preds=[]
-                scre_labels=[]
-                scre_all_pred=[]
-                for step, inputs in enumerate(model.test_data_loader):
-                    inputs.to(device)
-                    cpu_logits, graphic_logits, hard_logits, ram_logits, scre_logits, _=model(inputs)
+        log(f'Epoch {i+1}: average training loss = {loss_rec/count:.6f}')
 
-                    label_trans=torch.transpose(inputs['label'],0,1)
-                    cpu_label=label_trans[0]
-                    graphic_label=label_trans[1]
-                    hard_label=label_trans[2]
-                    ram_label=label_trans[3]
-                    scre_label=label_trans[4]
+        # Select the checkpoint using validation task-averaged accuracy only.
+        valid_accs, valid_mean_acc, _ = evaluate(model, model.valid_data_loader, device)
+        log(f'Epoch {i+1}: validation accuracies = {valid_accs}')
+        log(f'Epoch {i+1}: validation task-averaged accuracy = {valid_mean_acc:.6f}')
+        if valid_mean_acc > best_valid_acc:
+            best_valid_acc = valid_mean_acc
+            best_epoch = i + 1
+            torch.save({'epoch': best_epoch,
+                        'valid_mean_acc': best_valid_acc,
+                        'model_state_dict': model.state_dict()}, checkpoint_path)
+            log(f'Best checkpoint updated at epoch {best_epoch}')
 
-                    cpu_labels.extend(cpu_label.cpu().tolist())
-                    cpu_preds.extend(torch.argmax(cpu_logits,dim=-1).cpu().tolist())
-                    cpu_all_pred.extend(cpu_logits.cpu().tolist())
-                    graphic_labels.extend(graphic_label.cpu().tolist())
-                    graphic_preds.extend(torch.argmax(graphic_logits,dim=-1).cpu().tolist())
-                    graphic_all_pred.extend(graphic_logits.cpu().tolist())
-                    hard_labels.extend(hard_label.cpu().tolist())
-                    hard_preds.extend(torch.argmax(hard_logits,dim=-1).cpu().tolist())
-                    hard_all_pred.extend(hard_logits.cpu().tolist())
-                    ram_labels.extend(ram_label.cpu().tolist())
-                    ram_preds.extend(torch.argmax(ram_logits,dim=-1).cpu().tolist())
-                    ram_all_pred.extend(ram_logits.cpu().tolist())
-                    scre_labels.extend(scre_label.cpu().tolist())
-                    scre_preds.extend(torch.argmax(scre_logits,dim=-1).cpu().tolist())
-                    scre_all_pred.extend(scre_logits.cpu().tolist())
-                    #break
+    # ----------------------- Final test -----------------------
+    checkpoint = torch.load(checkpoint_path, map_location='cpu')
+    model.load_state_dict(checkpoint['model_state_dict'])
+    del checkpoint
+    log(f'Selected epoch: {best_epoch}, validation accuracy: {best_valid_acc:.6f}')
+    test_accs, test_mean_acc, records = evaluate(
+        model, model.test_data_loader, device, collect_predictions=True)
+    for task, acc in test_accs.items():
+        log(f'Test {task} accuracy: {acc:.6f}')
+    log(f'Test task-averaged accuracy: {test_mean_acc:.6f}')
 
-                cpu_acc=sum([int(i==j) for i,j in zip(cpu_preds, cpu_labels)])/len(cpu_preds)
-                graphic_acc=sum([int(i==j) for i,j in zip(graphic_preds, graphic_labels)])/len(graphic_preds)
-                hard_acc=sum([int(i==j) for i,j in zip(hard_preds, hard_labels)])/len(hard_preds)
-                ram_acc=sum([int(i==j) for i,j in zip(ram_preds, ram_labels)])/len(ram_preds)
-                scre_acc=sum([int(i==j) for i,j in zip(scre_preds, scre_labels)])/len(scre_preds)
-            
-                f = open(log_file_name, "a")
-                f.write(str(i)+" epoch test cpu accuracy is : "+str(cpu_acc)+'\n')
-                f.write(str(i)+" epoch test graphic card accuracy is : "+str(graphic_acc)+'\n')
-                f.write(str(i)+" epoch test hard disk accuracy is : "+str(hard_acc)+'\n')
-                f.write(str(i)+" epoch test ram accuracy is : "+str(ram_acc)+'\n')
-                f.write(str(i)+" epoch test scre accuracy is : "+str(scre_acc)+'\n')
-                f.close()
-                
-                print(i," epoch test cpu accuracy is : ",cpu_acc)
-                print(i," epoch test graphic card accuracy is : ",graphic_acc)
-                print(i," epoch test hard disk accuracy is : ",hard_acc)
-                print(i," epoch test ram accuracy is : ",ram_acc)
-                print(i," epoch test scre accuracy is : ",scre_acc)
-            
-            PATH = "./../autodl-tmp/checkpoint/MoELMH_exp5_k3_reviseMIL_SimLab/run2/MoELMH_exp5_k3_reviseMIL_SimLab_CEL_Epoch_"+str(i+1)+".pt"
-            torch.save({
-                    'epoch': i+1,
-                    'plm_state_dict': model.promptModel.plm.state_dict(),
-                    'template_state_dict': model.promptModel.template.state_dict(),
-                    'optimizer1_state_dict': model.optimizer1.state_dict(),
-                    'optimizer2_state_dict': model.optimizer2.state_dict(),
-                    'optimizer3_state_dict': model.optimizer3.state_dict(),
-                    'loss': shared_loss,
-                    'w_gate': model.w_gate.state_dict(),
-                    'expert0': model.MoELMH[0].state_dict(),
-                    'expert1': model.MoELMH[1].state_dict(),
-                    'expert2': model.MoELMH[2].state_dict(),
-                    'expert3': model.MoELMH[3].state_dict(),
-                    'expert4': model.MoELMH[4].state_dict(),
-                    }, PATH)
-    
-    #assert(1==2,'test success!!!')
-    print('test success!!!')
-    #-----------------------Validate-------------------------
-    model.eval()
-    cpu_preds=[]
-    cpu_labels=[]
-    graphic_preds=[]
-    graphic_labels=[]
-    hard_preds=[]
-    hard_labels=[]
-    ram_preds=[]
-    ram_labels=[]
-    scre_preds=[]
-    scre_labels=[]
-    with torch.no_grad():
-        model.eval()
-        #for step, inputs in enumerate(graphic_model.valid_data_loader):
-        for step, inputs in enumerate(model.valid_data_loader):
-            inputs.to(device)
-
-            #share model
-            cpu_logits, graphic_logits, hard_logits, ram_logits, scre_logits, _ = model(inputs)
-
-            label_trans=torch.transpose(inputs['label'],0,1)
-            cpu_label=label_trans[0]
-            graphic_label=label_trans[1]
-            hard_label=label_trans[2]
-            ram_label=label_trans[3]
-            scre_label=label_trans[4]
-
-            cpu_labels.extend(cpu_label.cpu().tolist())
-            cpu_preds.extend(torch.argmax(cpu_logits,dim=-1).cpu().tolist())
-            graphic_labels.extend(graphic_label.cpu().tolist())
-            graphic_preds.extend(torch.argmax(graphic_logits,dim=-1).cpu().tolist())
-            hard_labels.extend(hard_label.cpu().tolist())
-            hard_preds.extend(torch.argmax(hard_logits,dim=-1).cpu().tolist())
-            ram_labels.extend(ram_label.cpu().tolist())
-            ram_preds.extend(torch.argmax(ram_logits,dim=-1).cpu().tolist())
-            scre_labels.extend(scre_label.cpu().tolist())
-            scre_preds.extend(torch.argmax(scre_logits,dim=-1).cpu().tolist())
-            #break
-            
-        
-    cpu_acc=sum([int(i==j) for i,j in zip(cpu_preds, cpu_labels)])/len(cpu_preds)
-    graphic_acc=sum([int(i==j) for i,j in zip(graphic_preds, graphic_labels)])/len(graphic_preds)
-    hard_acc=sum([int(i==j) for i,j in zip(hard_preds, hard_labels)])/len(hard_preds)
-    ram_acc=sum([int(i==j) for i,j in zip(ram_preds, ram_labels)])/len(ram_preds)
-    scre_acc=sum([int(i==j) for i,j in zip(scre_preds, scre_labels)])/len(scre_preds)
-    
-    f = open(log_file_name, "a")
-    f.write(" validate cpu accuracy is : "+str(cpu_acc)+'\n')
-    f.write(" validate graphic card accuracy is : "+str(graphic_acc)+'\n')
-    f.write(" validate hard disk accuracy is : "+str(hard_acc)+'\n')
-    f.write(" validate ram accuracy is : "+str(ram_acc)+'\n')
-    f.write(" validate scre accuracy is : "+str(scre_acc)+'\n')
-    f.close()
-    
-    print("cpu accuracy is : ",cpu_acc)
-    print("graphic card accuracy is : ",graphic_acc)
-    print("hard disk accuracy is : ",hard_acc)
-    print("ram accuracy is : ",ram_acc)
-    print("scre accuracy is : ",scre_acc)
-
-    
-    #-----------------------Fine tune-------------------------
-    #model.train()
-    for i in range(20):
-        count=0
-        loss_rec=0
-        model.train()
-        for batch in model.finetune_data_loader:
-            batch.to(device)
-            
-            labels=batch['label']
-            label_trans=torch.transpose(batch['label'],0,1)
-            cpu_labels=label_trans[0]
-            graphic_labels=label_trans[1]
-            hard_labels=label_trans[2]
-            ram_labels=label_trans[3]
-            scre_labels=label_trans[4]
-            
-            #share model
-            cpu_logits, graphic_logits, hard_logits, ram_logits, scre_logits, miloss = model(batch)
-            
-            cpu_loss=model.cross_entropy(cpu_logits,cpu_labels)
-            graphic_loss=model.cross_entropy(graphic_logits,graphic_labels)
-            hard_loss=model.cross_entropy(hard_logits,hard_labels)
-            ram_loss=model.cross_entropy(ram_logits,ram_labels)
-            scre_loss=model.cross_entropy(scre_logits,scre_labels)
-            
-            shared_loss=cpu_loss+graphic_loss+hard_loss+ram_loss+scre_loss+miloss
-            
-            shared_loss.backward()
-            
-            model.optimizer1.step()
-            model.optimizer1.zero_grad()
-            
-            model.optimizer2.step()
-            model.optimizer2.zero_grad()
-            
-            model.optimizer3.step()
-            model.optimizer3.zero_grad()
-            
-            count+=1
-            loss_rec+=shared_loss
-            #break
-            
-            
-        gc.collect()
-        torch.cuda.empty_cache()
-        print('NO.',i,' epoch avg loss: ',loss_rec/count)
-        
-        f = open(log_file_name, "a")
-        f.write('NO.'+str(i+1)+' epoch avg loss: '+str(loss_rec/count)+'\n')
-        f.close()
-        
-        #-----------------------test-------------------------
-        if(i==4 or i==9 or i==14 or i==19):
-            with torch.no_grad():
-                model.eval()
-                cpu_preds=[]
-                cpu_labels=[]
-                cpu_all_pred=[]
-                graphic_preds=[]
-                graphic_labels=[]
-                graphic_all_pred=[]
-                hard_preds=[]
-                hard_labels=[]
-                hard_all_pred=[]
-                ram_preds=[]
-                ram_labels=[]
-                ram_all_pred=[]
-                scre_preds=[]
-                scre_labels=[]
-                scre_all_pred=[]
-                for step, inputs in enumerate(model.test_data_loader):
-                    inputs.to(device)
-                    cpu_logits, graphic_logits, hard_logits, ram_logits, scre_logits, _=model(inputs)
-
-                    label_trans=torch.transpose(inputs['label'],0,1)
-                    cpu_label=label_trans[0]
-                    graphic_label=label_trans[1]
-                    hard_label=label_trans[2]
-                    ram_label=label_trans[3]
-                    scre_label=label_trans[4]
-
-                    cpu_labels.extend(cpu_label.cpu().tolist())
-                    cpu_preds.extend(torch.argmax(cpu_logits,dim=-1).cpu().tolist())
-                    cpu_all_pred.extend(cpu_logits.cpu().tolist())
-                    graphic_labels.extend(graphic_label.cpu().tolist())
-                    graphic_preds.extend(torch.argmax(graphic_logits,dim=-1).cpu().tolist())
-                    graphic_all_pred.extend(graphic_logits.cpu().tolist())
-                    hard_labels.extend(hard_label.cpu().tolist())
-                    hard_preds.extend(torch.argmax(hard_logits,dim=-1).cpu().tolist())
-                    hard_all_pred.extend(hard_logits.cpu().tolist())
-                    ram_labels.extend(ram_label.cpu().tolist())
-                    ram_preds.extend(torch.argmax(ram_logits,dim=-1).cpu().tolist())
-                    ram_all_pred.extend(ram_logits.cpu().tolist())
-                    scre_labels.extend(scre_label.cpu().tolist())
-                    scre_preds.extend(torch.argmax(scre_logits,dim=-1).cpu().tolist())
-                    scre_all_pred.extend(scre_logits.cpu().tolist())
-                    #break
-                    
-                cpu_acc=sum([int(i==j) for i,j in zip(cpu_preds, cpu_labels)])/len(cpu_preds)
-                graphic_acc=sum([int(i==j) for i,j in zip(graphic_preds, graphic_labels)])/len(graphic_preds)
-                hard_acc=sum([int(i==j) for i,j in zip(hard_preds, hard_labels)])/len(hard_preds)
-                ram_acc=sum([int(i==j) for i,j in zip(ram_preds, ram_labels)])/len(ram_preds)
-                scre_acc=sum([int(i==j) for i,j in zip(scre_preds, scre_labels)])/len(scre_preds)
-
-            save_path="./result/MoELMH_exp5_k3_reviseMIL_SimLab/run2/MoELMH_exp5_k3_CEL_all_epoch_"+str(i+1)+"_test_res.csv"
-            n=len(cpu_labels)
-            record=[]
-            for j in range(0,n):
-                tmp={"index":j, "cpu_label":cpu_labels[j], "cpu_prediction":cpu_preds[j], "cpu_all_pred": cpu_all_pred[j],\
-                                "graphic_label":graphic_labels[j], "graphic_prediction":graphic_preds[j], "graphic_all_pred": graphic_all_pred[j],\
-                                "hard_label":hard_labels[j], "hard_prediction":hard_preds[j], "hard_all_pred": hard_all_pred[j],\
-                                "ram_label":ram_labels[j], "ram_prediction":ram_preds[j], "ram_all_pred": ram_all_pred[j],\
-                                "screen_label":scre_labels[j], "screen_prediction":scre_preds[j], "screen_all_pred": scre_all_pred[j]}
-                record.append(tmp)
-
-            with open(save_path, 'w', newline='') as csvfile:
-                fieldnames = ['index', 'cpu_label','cpu_prediction','cpu_all_pred',\
-                             'graphic_label','graphic_prediction','graphic_all_pred',\
-                             'hard_label','hard_prediction','hard_all_pred',\
-                             'ram_label','ram_prediction','ram_all_pred',\
-                             'screen_label','screen_prediction','screen_all_pred']
-                writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-
-                writer.writeheader()
-                writer.writerows(record)
-            print(save_path)
-            print(i," epoch test cpu accuracy is : ",cpu_acc)
-            print(i," epoch test graphic card accuracy is : ",graphic_acc)
-            print(i," epoch test hard disk accuracy is : ",hard_acc)
-            print(i," epoch test ram accuracy is : ",ram_acc)
-            print(i," epoch test scre accuracy is : ",scre_acc)
-            
-            f = open(log_file_name, "a")
-            f.write(str(i+1)+" epoch test cpu accuracy is : "+str(cpu_acc)+'\n')
-            f.write(str(i+1)+" epoch test graphic card accuracy is : "+str(graphic_acc)+'\n')
-            f.write(str(i+1)+" epoch test hard disk accuracy is : "+str(hard_acc)+'\n')
-            f.write(str(i+1)+" epoch test ram accuracy is : "+str(ram_acc)+'\n')
-            f.write(str(i+1)+" epoch test scre accuracy is : "+str(scre_acc)+'\n')
-            f.close()
+    save_path = os.path.join(result_dir, 'best_model_test_res.csv')
+    with open(save_path, 'w', newline='') as csvfile:
+        writer = csv.DictWriter(csvfile, fieldnames=list(records[0].keys()))
+        writer.writeheader()
+        writer.writerows(records)
+    print(save_path)
